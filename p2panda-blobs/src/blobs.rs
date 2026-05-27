@@ -1,125 +1,103 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_lite::Stream;
 use iroh_blobs::Hash as IrohHash;
-use iroh_blobs::downloader::Downloader;
-use iroh_blobs::store::{Map, Store};
-use iroh_blobs::util::local_pool::{Config as LocalPoolConfig, LocalPool};
-use p2panda_core::Hash;
-use p2panda_net::{Network, NetworkBuilder, TopicId};
-use p2panda_sync::TopicQuery;
+use iroh_blobs::api::Store;
+use iroh_blobs::api::downloader::Downloader;
+use iroh_blobs::api::proto::BlobStatus;
+use iroh_blobs::{ALPN, BlobsProtocol};
+use p2panda_core::{Hash, Topic};
+use p2panda_net::{AddressBook, Endpoint};
 
-use crate::DownloadBlobEvent;
-use crate::config::Config;
-use crate::download::download_blob;
+use crate::download::{DownloadBlobEvent, download_blob};
 use crate::export::export_blob;
 use crate::import::{ImportBlobEvent, import_blob, import_blob_from_stream};
-use crate::protocol::{BLOBS_ALPN, BlobsProtocol};
 
 /// Blobs service offering storage, retrieval and synchronisation of content-addressed data.
-#[derive(Debug)]
-pub struct Blobs<T, S>
-where
-    S: Store,
-{
+#[derive(Debug, Clone)]
+pub struct Blobs {
+    address_book: AddressBook,
     downloader: Downloader,
-    network: Network<T>,
-    rt: LocalPool,
-    store: S,
+    store: Store,
 }
 
-impl<T, S> Blobs<T, S>
-where
-    T: TopicQuery + TopicId + 'static,
-    S: Store,
-{
-    /// Returns a new instance of `Blobs` using the given `NetworkBuilder` and store
-    /// implementation.
-    pub async fn from_builder(
-        network_builder: NetworkBuilder<T>,
-        store: S,
-    ) -> Result<(Network<T>, Self)> {
-        Blobs::from_builder_with_config(network_builder, store, Config::default()).await
-    }
-
-    /// Returns a new instance of `Blobs` using the given `NetworkBuilder`, store
-    /// implementation and configuration.
-    pub async fn from_builder_with_config(
-        network_builder: NetworkBuilder<T>,
-        store: S,
-        config: Config,
-    ) -> Result<(Network<T>, Self)> {
-        // Calls `num_cpus::get()` to define thread count.
-        let local_pool_config = LocalPoolConfig::default();
-        let local_pool = LocalPool::new(local_pool_config);
-
-        let network = network_builder
-            .protocol(
-                BLOBS_ALPN,
-                BlobsProtocol::new(store.clone(), local_pool.handle().clone()),
-            )
-            .build()
+impl Blobs {
+    /// Returns a new instance of `Blobs`.
+    ///
+    /// The blobs protocol handler is registered on the given `p2panda-net` endpoint, allowing the
+    /// node to serve blobs to peers. The caller is responsible for constructing the store (for
+    /// example [`MemoryStore`](crate::MemoryStore) or [`FilesystemStore`](crate::FilesystemStore)).
+    pub async fn new(
+        endpoint: Endpoint,
+        address_book: AddressBook,
+        store: Store,
+    ) -> Result<Self> {
+        endpoint
+            .accept(ALPN, BlobsProtocol::new(&store, None))
             .await?;
 
-        let downloader = Downloader::with_config(
-            store.clone(),
-            network.endpoint().clone(),
-            local_pool.handle().clone(),
-            config.clone().into(),
-            config.into(),
-        );
+        let iroh_endpoint = endpoint.endpoint().await?;
+        let downloader = store.downloader(&iroh_endpoint);
 
-        let blobs = Self {
+        Ok(Self {
+            address_book,
             downloader,
-            network: network.clone(),
-            rt: local_pool,
             store,
-        };
-
-        Ok((network, blobs))
+        })
     }
 
-    /// Get an entry for a hash.
-    ///
-    /// The entry provides access to metadata and methods for retrieving the actual blob data.
-    pub async fn get(&self, hash: Hash) -> anyhow::Result<Option<<S as Map>::Entry>> {
+    /// Returns a reference to the underlying `iroh-blobs` store.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Returns the status of a blob in the local store.
+    pub async fn status(&self, hash: Hash) -> Result<BlobStatus> {
         let hash = IrohHash::from_bytes(*hash.as_bytes());
-        let entry = self.store.get(&hash).await?;
-        Ok(entry)
+        Ok(self.store.status(hash).await?)
+    }
+
+    /// Returns whether a complete blob is present in the local store.
+    pub async fn has(&self, hash: Hash) -> Result<bool> {
+        let hash = IrohHash::from_bytes(*hash.as_bytes());
+        Ok(self.store.has(hash).await?)
     }
 
     /// Import a blob from the given path.
     pub async fn import_blob(&self, path: PathBuf) -> impl Stream<Item = ImportBlobEvent> {
-        import_blob(self.store.clone(), self.rt.handle().clone(), path).await
+        import_blob(self.store.clone(), path).await
     }
 
     /// Import a blob from the given stream.
     pub async fn import_blob_from_stream<D>(&self, data: D) -> impl Stream<Item = ImportBlobEvent>
     where
-        D: Stream<Item = io::Result<Bytes>> + Send + Unpin + 'static,
+        D: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
     {
-        import_blob_from_stream(self.store.clone(), self.rt.handle().clone(), data).await
+        import_blob_from_stream(self.store.clone(), data).await
     }
 
-    /// Download a blob from a network peer.
-    pub async fn download_blob(&self, hash: Hash) -> impl Stream<Item = DownloadBlobEvent> {
+    /// Download a blob from peers known to be interested in the given topic.
+    pub async fn download_blob(
+        &self,
+        topic: Topic,
+        hash: Hash,
+    ) -> impl Stream<Item = DownloadBlobEvent> {
         download_blob(
-            self.network.clone(),
+            self.address_book.clone(),
             self.downloader.clone(),
-            self.rt.handle().clone(),
+            topic,
             hash,
         )
         .await
     }
 
     /// Export a blob to the given filesystem path.
-    pub async fn export_blob(&self, hash: Hash, path: &PathBuf) -> Result<()> {
-        export_blob(&self.store, hash, path).await?;
-        Ok(())
+    pub async fn export_blob(&self, hash: Hash, path: &Path) -> Result<()> {
+        export_blob(&self.store, hash, path).await
     }
 }

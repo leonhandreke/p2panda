@@ -2,20 +2,13 @@
 
 use anyhow::{Result, ensure};
 use futures_lite::{Stream, StreamExt};
-use iroh::NodeAddr;
-use iroh_blobs::downloader::{DownloadRequest, Downloader};
-use iroh_blobs::get::Stats;
-use iroh_blobs::get::db::DownloadProgress;
-use iroh_blobs::util::local_pool::LocalPoolHandle;
-use iroh_blobs::util::progress::{AsyncChannelProgressSender, ProgressSender};
-use iroh_blobs::{BlobFormat, Hash as IrohHash, HashAndFormat};
-use p2panda_core::Hash;
-use p2panda_net::{Network, TopicId};
-use p2panda_sync::TopicQuery;
+use iroh_blobs::Hash as IrohHash;
+use iroh_blobs::api::downloader::{DownloadProgressItem, Downloader};
+use p2panda_core::{Hash, Topic};
+use p2panda_net::AddressBook;
+use p2panda_net::utils::from_verifying_key;
 use serde::{Deserialize, Serialize};
 use serde_error::Error as RpcError;
-
-use crate::from_node_addr;
 
 /// Status of a blob download attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,60 +17,52 @@ pub enum DownloadBlobEvent {
     Abort(RpcError),
 }
 
-pub(crate) async fn download_blob<T: TopicQuery + TopicId + 'static>(
-    network: Network<T>,
+pub(crate) async fn download_blob(
+    address_book: AddressBook,
     downloader: Downloader,
-    pool_handle: LocalPoolHandle,
+    topic: Topic,
     hash: Hash,
 ) -> impl Stream<Item = DownloadBlobEvent> {
     let (sender, receiver) = async_channel::bounded(1024);
-    let progress = AsyncChannelProgressSender::new(sender);
-    let hash_and_format = HashAndFormat {
-        hash: IrohHash::from_bytes(*hash.as_bytes()),
-        format: BlobFormat::Raw,
-    };
+    let hash = IrohHash::from_bytes(*hash.as_bytes());
 
-    pool_handle.spawn_detached(move || async move {
-        match download_queued(network, &downloader, hash_and_format, progress.clone()).await {
-            Ok(stats) => {
-                progress.send(DownloadProgress::AllDone(stats)).await.ok();
-            }
-            Err(err) => {
-                progress
-                    .send(DownloadProgress::Abort(RpcError::new(&*err)))
-                    .await
-                    .ok();
-            }
-        }
+    tokio::spawn(async move {
+        let event = match download_inner(address_book, downloader, topic, hash).await {
+            Ok(()) => DownloadBlobEvent::Done,
+            Err(err) => DownloadBlobEvent::Abort(RpcError::new(&*err)),
+        };
+        sender.send(event).await.ok();
     });
 
-    receiver.filter_map(|event| match event {
-        DownloadProgress::AllDone(_) => Some(DownloadBlobEvent::Done),
-        // @TODO: Use own error type here
-        DownloadProgress::Abort(err) => Some(DownloadBlobEvent::Abort(err)),
-        _ => {
-            // @TODO: Add more event types
-            None
-        }
-    })
+    receiver
 }
 
-async fn download_queued<T: TopicQuery + TopicId + 'static>(
-    network: Network<T>,
-    downloader: &Downloader,
-    hash_and_format: HashAndFormat,
-    progress: AsyncChannelProgressSender<DownloadProgress>,
-) -> Result<Stats> {
-    let addrs = network.known_peers().await?;
-    ensure!(!addrs.is_empty(), "no way to reach a node for download");
-
-    let iroh_addrs: Vec<NodeAddr> = addrs
-        .iter()
-        .map(|addr| from_node_addr(addr.clone()))
+async fn download_inner(
+    address_book: AddressBook,
+    downloader: Downloader,
+    topic: Topic,
+    hash: IrohHash,
+) -> Result<()> {
+    // Candidate providers are the peers known to be interested in this topic. Transport address
+    // resolution is delegated to the endpoint's discovery layer, so we only need their node ids.
+    let node_infos = address_book.node_infos_by_topics([topic]).await?;
+    ensure!(
+        !node_infos.is_empty(),
+        "no known providers for topic to download from"
+    );
+    let providers: Vec<iroh::EndpointId> = node_infos
+        .into_iter()
+        .map(|info| from_verifying_key(info.node_id))
         .collect();
-    let req = DownloadRequest::new(hash_and_format, iroh_addrs).progress_sender(progress);
-    let handle = downloader.queue(req).await;
 
-    let stats = handle.await?;
-    Ok(stats)
+    let mut stream = downloader.download(hash, providers).stream().await?;
+    while let Some(item) = stream.next().await {
+        match item {
+            DownloadProgressItem::Error(err) => anyhow::bail!("download failed: {err}"),
+            DownloadProgressItem::DownloadError => anyhow::bail!("download failed"),
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
