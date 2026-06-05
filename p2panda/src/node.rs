@@ -4,18 +4,26 @@ use std::fmt::Debug;
 
 use futures_util::Stream;
 use p2panda_core::Topic;
+use p2panda_encryption::Rng;
 use p2panda_net::iroh_endpoint::RelayUrl;
 use p2panda_net::{NetworkId, NodeId};
+use p2panda_spaces::test_utils::TestKeyStore;
 use p2panda_store::sqlite::{SqliteError, SqliteStore, SqliteStoreBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::oneshot;
 
 pub use crate::builder::NodeBuilder;
 use crate::credentials::Credentials;
 use crate::forge::{Forge, OperationForge};
 use crate::network::{Network, NetworkConfig, NetworkError};
 use crate::operation::{Extensions, LogId};
-use crate::processor::{Pipeline, TaskTracker};
+use crate::processor::{Event, Pipeline, TaskTracker};
+use crate::spaces::types::{SpacesManager, SpacesManagerError, TestSpacesStore};
+use crate::spaces::{
+    AccessLevel, ActorId, CreateGroupFuture, Group, GroupError, Member, MemberError, Space,
+    SpaceError, SpaceFuture, SpaceId, actor_to_topic, to_initial_members,
+};
 use crate::streams::{
     EphemeralStreamPublisher, EphemeralStreamSubscription, StreamFrom, StreamPublisher,
     StreamSubscription, SystemEvent, ephemeral_stream, event_stream, processed_stream,
@@ -33,6 +41,7 @@ pub struct Node {
     // make the number of processors configurable to avoid head-of-line blocking.
     pipeline: Pipeline<LogId, Extensions, Topic>,
     network: Network,
+    spaces_manager: SpacesManager,
 }
 
 impl Node {
@@ -70,7 +79,7 @@ impl Node {
         store: SqliteStore,
         credentials: Credentials,
         pipeline: Pipeline<LogId, Extensions, Topic>,
-    ) -> Result<Self, NetworkError> {
+    ) -> Result<Self, SpawnError> {
         let forge = OperationForge::new(credentials.clone(), store.clone());
 
         let network = Network::spawn(
@@ -80,6 +89,27 @@ impl Node {
         )
         .await?;
 
+        let spaces_manager = {
+            let rng = Rng::default();
+
+            // TODO: Expose configuration to public API.
+            let spaces_config = p2panda_spaces::Config::default();
+
+            // TODO: Use SQLite stores here.
+            let store = TestSpacesStore::new();
+            let key_store = TestKeyStore::new();
+
+            SpacesManager::new_with_config(
+                store,
+                key_store,
+                forge.clone(),
+                (&credentials).into(),
+                &spaces_config,
+                rng,
+            )
+            .await?
+        };
+
         Ok(Node {
             config,
             store,
@@ -87,6 +117,7 @@ impl Node {
             credentials,
             pipeline,
             network,
+            spaces_manager,
         })
     }
 
@@ -358,6 +389,126 @@ impl Node {
         Ok(event_stream(discovery_events))
     }
 
+    pub async fn member(
+        &self,
+        _actor_id: impl Into<ActorId>,
+    ) -> Result<Option<Member>, MemberError> {
+        todo!()
+    }
+
+    pub async fn members(&self) -> Result<Vec<Member>, MemberError> {
+        todo!()
+    }
+
+    pub async fn register_member(&self, member: Member) -> Result<(), MemberError> {
+        let member: p2panda_spaces::member::Member = member.into();
+        self.spaces_manager.register_member(&member).await?;
+
+        Ok(())
+    }
+
+    pub async fn group(&self, actor_id: impl Into<ActorId>) -> Result<Option<Group>, GroupError> {
+        match self.spaces_manager.group(actor_id.into()).await? {
+            Some(inner) => {
+                let topic = actor_to_topic(inner.id());
+                let (tx, rx) = self.stream::<()>(topic).await?;
+
+                Ok(Some(Group {
+                    inner,
+                    manager: self.spaces_manager.clone(),
+                    tx,
+                    rx,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_group<T: Clone + Into<ActorId>>(
+        &self,
+        initial_members: &[(T, AccessLevel)],
+    ) -> Result<CreateGroupFuture, GroupError> {
+        // Issue event to create an auth group.
+        let initial_members = to_initial_members(initial_members);
+        let (_, group_id, message) = self.spaces_manager.create_group(&initial_members).await?;
+
+        // Establish a topic stream to process group events and subscribe to outcomes.
+        let topic = actor_to_topic(group_id);
+
+        // TODO: Allow option to _not_ subscribe to network. Group control messages are _never_
+        // shared with anyone just like that, except when being subscribed through a space which
+        // depends on them.
+        let (tx, rx) = self.stream::<()>(topic).await?;
+
+        // Process operation locally by importing it as an "external stream". This allows any
+        // subscriber to be informed about anything coming in. We'll be notified when processing the
+        // whole stream has ended.
+        let processed = tx
+            .import(futures_util::stream::once(async {
+                message.into_operation()
+            }))
+            .await?;
+
+        Ok(CreateGroupFuture {
+            group_id,
+            tx,
+            rx,
+            processed,
+            manager: self.spaces_manager.clone(),
+        })
+    }
+
+    pub async fn space(&self, space_id: impl Into<SpaceId>) -> Result<Option<Space>, SpaceError> {
+        let inner = self.spaces_manager.space(space_id.into()).await?;
+
+        Ok(inner.map(|inner| Space {
+            inner,
+            manager: self.spaces_manager.clone(),
+            pipeline: self.pipeline.clone(),
+        }))
+    }
+
+    pub async fn create_space<T: Into<ActorId>>(
+        &self,
+        space_id: impl Into<SpaceId>,
+        _initial_members: &[(T, AccessLevel)],
+    ) -> Result<SpaceFuture, SpaceError> {
+        let space_id = space_id.into();
+        let (_, space_y, messages) = self.spaces_manager.create_space(space_id, &[]).await?;
+        let group_id = space_y.group_id;
+
+        // Process operation locally.
+        let topic = space_id.to_bytes().into();
+        let (tx, rx) = oneshot::channel::<Vec<Event<LogId, Extensions, Topic>>>();
+        let pipeline = self.pipeline.clone();
+
+        tokio::spawn(async move {
+            let mut events = Vec::new();
+
+            for message in messages {
+                // TODO: Figure out how to subscribe to the events now.
+                let event = crate::streams::process_published_operation(
+                    message.into_operation(),
+                    topic,
+                    &pipeline,
+                )
+                .await;
+
+                events.push(event);
+            }
+
+            let _ = tx.send(events);
+        });
+
+        Ok(SpaceFuture {
+            space_id,
+            group_id,
+            rx,
+            manager: self.spaces_manager.clone(),
+            pipeline: self.pipeline.clone(),
+        })
+    }
+
     /// Returns the node identifier (public key).
     pub fn id(&self) -> NodeId {
         self.forge.verifying_key()
@@ -366,6 +517,12 @@ impl Node {
     /// Returns the network identifier being used by the node.
     pub fn network_id(&self) -> NetworkId {
         self.network.network_id()
+    }
+
+    pub async fn me(&self) -> Result<Member, MemberError> {
+        let inner = self.spaces_manager.me().await?;
+
+        Ok(Member { inner })
     }
 
     /// Inserts a bootstrap node into the local address book.
@@ -435,12 +592,15 @@ pub enum SpawnError {
 
     #[error(transparent)]
     Store(#[from] SqliteError),
+
+    #[error(transparent)]
+    SpacesManager(#[from] SpacesManagerError),
 }
 
 /// Broken / closed communication channel with the internal actor in `p2panda-net` prevented
 /// creation of stream. This can be due to the actor crashing.
 ///
 /// Users may re-attempt creating a new stream in case the actor restarted later.
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 #[error("error occurred in internal actor: {0}")]
 pub struct CreateStreamError(pub String);

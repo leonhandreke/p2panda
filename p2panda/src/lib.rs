@@ -258,6 +258,7 @@ pub mod network;
 pub mod node;
 pub mod operation;
 pub mod processor;
+pub mod spaces;
 pub mod streams;
 #[cfg(any(test, feature = "test_utils"))]
 pub mod test_utils;

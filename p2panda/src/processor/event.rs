@@ -4,9 +4,13 @@ use std::borrow::Borrow;
 
 use p2panda_core::traits::Digest;
 use p2panda_core::{Body, Hash, Header, LogId, Operation, PruneFlag, SeqNum, VerifyingKey};
+use p2panda_spaces::SpacesArgs;
 use p2panda_stream::ingest::{IngestArgs, IngestError, IngestResult};
 use p2panda_stream::log_prune::{LogPruneArgs, LogPruneError, LogPruneResult};
 use thiserror::Error;
+
+use crate::spaces::SpaceId;
+use crate::spaces::types::AuthCapabilities;
 
 /// Status of an event being processed by a _single_ processor in the pipeline.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +155,17 @@ where
 {
     fn borrow(&self) -> &LogPruneArgs<VerifyingKey, L, SeqNum> {
         &self.log_prune_args
+    }
+}
+
+// TODO: Extract spaces args for processor.
+impl<L, E, TP> Borrow<SpacesArgs<SpaceId, AuthCapabilities>> for Event<L, E, TP>
+where
+    L: LogId,
+    TP: Clone,
+{
+    fn borrow(&self) -> &SpacesArgs<SpaceId, AuthCapabilities> {
+        todo!()
     }
 }
 

@@ -11,6 +11,9 @@ use thiserror::Error;
 
 use crate::credentials::Credentials;
 use crate::operation::{Extensions, Header, LogId, Operation};
+use crate::spaces::SpaceId;
+use crate::spaces::message::SpacesMessage;
+use crate::spaces::types::AuthCapabilities;
 
 /// Interface for obtaining a keypair and creating signed operations.
 pub trait Forge<TP, C, E> {
@@ -122,6 +125,47 @@ impl Forge<Topic, LogId, Extensions> for OperationForge {
         });
 
         Ok(operation)
+    }
+}
+
+impl p2panda_spaces::traits::Forge<SpaceId, SpacesMessage, AuthCapabilities> for OperationForge {
+    type Error = ForgeError;
+
+    fn verifying_key(&self) -> VerifyingKey {
+        self.credentials.verifying_key()
+    }
+
+    async fn forge(
+        &self,
+        args: p2panda_spaces::SpacesArgs<SpaceId, AuthCapabilities>,
+    ) -> Result<SpacesMessage, Self::Error> {
+        let operation = match args {
+            p2panda_spaces::SpacesArgs::KeyBundle { .. } => todo!(),
+            p2panda_spaces::SpacesArgs::Auth { .. } => todo!(),
+            p2panda_spaces::SpacesArgs::SpaceMembership { space_id, .. }
+            | p2panda_spaces::SpacesArgs::SpaceUpdate { space_id, .. } => {
+                let topic = Topic::from(space_id);
+                let log_id = LogId::from_topic(topic);
+
+                // TODO
+                let extensions = Extensions::from_topic(topic);
+
+                self.create_operation(topic, log_id, None, extensions)
+                    .await?
+            }
+            p2panda_spaces::SpacesArgs::Application { space_id, .. } => {
+                let topic = Topic::from(space_id);
+                let log_id = LogId::from_topic(topic);
+
+                // TODO
+                let extensions = Extensions::from_topic(topic);
+
+                self.create_operation(topic, log_id, None, extensions)
+                    .await?
+            }
+        };
+
+        Ok(operation.into())
     }
 }
 

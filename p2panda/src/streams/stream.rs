@@ -727,6 +727,7 @@ impl Future for PublishFuture {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct StreamSubscription<M> {
     topic: Topic,
     store: SqliteStore,
