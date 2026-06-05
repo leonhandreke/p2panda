@@ -16,7 +16,7 @@ use crate::types::StrongRemoveResolver;
 
 pub use forge::TestForge;
 pub use message::TestMessage;
-pub use store::{TestKeyStore, TestStore};
+pub use store::{MemoryStore, TestKeyStore, TestStore};
 
 pub type TestSpaceId = usize;
 
@@ -50,12 +50,9 @@ pub type TestSpaceError = SpaceError<
 >;
 
 pub struct TestPeer {
-    #[allow(unused)]
-    pub(crate) id: TestPeerId,
-    #[allow(unused)]
-    pub(crate) manager: TestManager,
-    #[allow(unused)]
-    pub(crate) credentials: Credentials,
+    pub id: TestPeerId,
+    pub manager: TestManager,
+    pub credentials: Credentials,
 }
 
 impl TestPeer {
