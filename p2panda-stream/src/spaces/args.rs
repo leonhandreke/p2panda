@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use p2panda_core::Operation;
+use p2panda_core::{Hash, VerifyingKey};
 use p2panda_spaces::SpacesArgs as SpacesMessageArgs;
 
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::large_enum_variant)]
-pub enum SpacesArgs<E, ID, C> {
+pub enum SpacesArgs<ID, C> {
     Process {
-        operation: Operation<E>,
+        operation_id: Hash,
+        verifying_key: VerifyingKey,
         args: SpacesMessageArgs<ID, C>,
     },
     #[default]

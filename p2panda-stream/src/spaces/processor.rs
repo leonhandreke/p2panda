@@ -3,15 +3,14 @@
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 
 use p2panda_spaces::Event;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::trace;
 
-use crate::Processor;
 use crate::spaces::SpacesArgs;
+use crate::Processor;
 
 #[derive(Clone)]
 pub enum SpacesResult<ID, C> {
@@ -28,43 +27,42 @@ impl<ID, C> SpacesResult<ID, C> {
     }
 }
 
-pub struct Spaces<T, E, ID, C> {
+pub struct Spaces<T, ID, C> {
     notify: Notify,
     queue: RefCell<VecDeque<(T, SpacesResult<ID, C>)>>,
-    _marker: PhantomData<E>,
 }
 
-impl<T, E, ID, C> Spaces<T, E, ID, C> {
+impl<T, ID, C> Spaces<T, ID, C> {
     pub fn new() -> Self {
         Self {
             notify: Notify::new(),
             queue: RefCell::new(VecDeque::new()),
-            _marker: Default::default(),
         }
     }
 }
 
 // NOTE: This is only here temporarily to satisfy clippy. We will, presumably, be supplying some
 // arguments to the `new()` method in the final implementation.
-impl<T, E, ID, C> Default for Spaces<T, E, ID, C> {
+impl<T, ID, C> Default for Spaces<T, ID, C> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T, E, ID, C> Processor<T> for Spaces<T, E, ID, C>
+impl<T, ID, C> Processor<T> for Spaces<T, ID, C>
 where
-    T: Borrow<SpacesArgs<E, ID, C>>,
+    T: Borrow<SpacesArgs<ID, C>>,
 {
     type Output = (T, SpacesResult<ID, C>);
 
     type Error = (T, SpacesError);
 
     async fn process(&self, input: T) -> Result<(), Self::Error> {
-        let input_args: &SpacesArgs<E, ID, C> = input.borrow();
+        let input_args: &SpacesArgs<ID, C> = input.borrow();
 
         let result = if let SpacesArgs::Process {
-            operation: _,
+            operation_id: _,
+            verifying_key: _,
             args: _,
         } = input_args
         {
