@@ -28,7 +28,7 @@ bytes = "1.11.1"
 futures-lite = "2.6.1"
 futures-util = { workspace = true }
 iroh = { version = "0.98", default-features = false }
-iroh-blobs = { version = "0.100", default-features = false, features = ["fs-store"] }
+iroh-blobs = { path = "../../iroh-blobs", default-features = false, features = ["fs-store"] }
 p2panda-core = { workspace = true, default-features = true }
 p2panda-net = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }
