@@ -17,12 +17,12 @@ pub enum DownloadBlobEvent {
     Abort(RpcError),
 }
 
-pub(crate) async fn download_blob(
+pub(crate) async fn download(
     address_book: AddressBook,
     downloader: Downloader,
     topic: Topic,
     hash: Hash,
-) -> impl Stream<Item = DownloadBlobEvent> {
+) -> impl Stream<Item = DownloadBlobEvent> + Unpin {
     let (sender, receiver) = async_channel::bounded(1024);
     let hash = IrohHash::from_bytes(*hash.as_bytes());
 
@@ -34,7 +34,7 @@ pub(crate) async fn download_blob(
         sender.send(event).await.ok();
     });
 
-    receiver
+    Box::pin(receiver)
 }
 
 async fn download_inner(

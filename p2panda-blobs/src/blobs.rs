@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::io;
-use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bytes::Bytes;
 use futures_lite::Stream;
 use iroh_blobs::Hash as IrohHash;
 use iroh_blobs::api::Store;
+use iroh_blobs::api::blobs::BlobReader;
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::api::proto::BlobStatus;
 use iroh_blobs::{ALPN, BlobsProtocol};
 use p2panda_core::{Hash, Topic};
 use p2panda_net::{AddressBook, Endpoint, NetworkId};
 
-use crate::download::{DownloadBlobEvent, download_blob};
-use crate::export::export_blob;
-use crate::import::{ImportBlobEvent, import_blob, import_blob_from_stream};
+use crate::download::{self, DownloadBlobEvent};
+use crate::import::{self, ImportBlobEvent};
 
 /// Blobs service offering storage, retrieval and synchronisation of content-addressed data.
 #[derive(Debug, Clone)]
@@ -63,11 +62,6 @@ impl Blobs {
         })
     }
 
-    /// Returns a reference to the underlying `iroh-blobs` store.
-    pub fn store(&self) -> &Store {
-        &self.store
-    }
-
     /// Returns the status of a blob in the local store.
     pub async fn status(&self, hash: Hash) -> Result<BlobStatus> {
         let hash = IrohHash::from_bytes(*hash.as_bytes());
@@ -80,37 +74,44 @@ impl Blobs {
         Ok(self.store.has(hash).await?)
     }
 
-    /// Import a blob from the given path.
-    pub async fn import_blob(&self, path: PathBuf) -> impl Stream<Item = ImportBlobEvent> {
-        import_blob(self.store.clone(), path).await
+    /// Returns a streaming reader over a blob's bytes from the local store.
+    ///
+    /// The blob must already be present locally; this does not fetch from the network. Use
+    /// [`Self::download`] first if you need to retrieve a blob you do not have yet.
+    pub fn read(&self, hash: Hash) -> BlobReader {
+        let hash = IrohHash::from_bytes(*hash.as_bytes());
+        self.store.reader(hash)
     }
 
-    /// Import a blob from the given stream.
-    pub async fn import_blob_from_stream<D>(&self, data: D) -> impl Stream<Item = ImportBlobEvent>
+    /// Reads a blob's full contents from the local store into memory.
+    ///
+    /// Prefer [`Self::read`] for large blobs to avoid buffering the whole payload at once.
+    pub async fn get(&self, hash: Hash) -> Result<Bytes> {
+        let hash = IrohHash::from_bytes(*hash.as_bytes());
+        Ok(self.store.get_bytes(hash).await?)
+    }
+
+    /// Import a blob from the given byte stream.
+    pub async fn import<D>(&self, data: D) -> impl Stream<Item = ImportBlobEvent> + Unpin
     where
         D: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
     {
-        import_blob_from_stream(self.store.clone(), data).await
+        import::import(self.store.clone(), data).await
     }
 
     /// Download a blob from peers known to be interested in the given topic.
-    pub async fn download_blob(
+    pub async fn download(
         &self,
         topic: Topic,
         hash: Hash,
-    ) -> impl Stream<Item = DownloadBlobEvent> {
-        download_blob(
+    ) -> impl Stream<Item = DownloadBlobEvent> + Unpin {
+        download::download(
             self.address_book.clone(),
             self.downloader.clone(),
             topic,
             hash,
         )
         .await
-    }
-
-    /// Export a blob to the given filesystem path.
-    pub async fn export_blob(&self, hash: Hash, path: &Path) -> Result<()> {
-        export_blob(&self.store, hash, path).await
     }
 }
 
