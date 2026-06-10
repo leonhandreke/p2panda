@@ -3,5 +3,5 @@
 mod args;
 mod processor;
 
-pub use args::SpacesArgs;
+pub use args::{SpacesArgs, SpacesMessage};
 pub use processor::{Spaces, SpacesError};

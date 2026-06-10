@@ -3,22 +3,36 @@
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fmt::Debug;
 
-use p2panda_spaces::Event;
+use p2panda_auth::traits::Conditions;
+use p2panda_spaces::manager::{Manager, ManagerError};
+use p2panda_spaces::traits::{
+    AuthStore, Forge, KeyRegistryStore, KeySecretStore, MessageStore, SpaceId, SpacesStore,
+};
+use p2panda_spaces::{Event, StrongRemoveResolver};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::trace;
 
-use crate::spaces::SpacesArgs;
 use crate::Processor;
+use crate::spaces::{SpacesArgs, SpacesMessage};
+
+// TODO: Replace generics where possible.
+//
+// `SqliteStore` will eventually satisfy all of the store-related bounds.
+type SpacesManager<SID, S, K, F, C> =
+    Manager<SID, S, K, F, SpacesMessage<SID, C>, C, StrongRemoveResolver<C>>;
+type SpacesManagerError<SID, S, K, F, C> =
+    ManagerError<SID, S, K, F, SpacesMessage<SID, C>, C, StrongRemoveResolver<C>>;
 
 #[derive(Clone)]
-pub enum SpacesResult<ID, C> {
-    Processed { events: Vec<Event<ID, C>> },
+pub enum SpacesResult<SID, C> {
+    Processed { events: Vec<Event<SID, C>> },
     Noop,
 }
 
-impl<ID, C> SpacesResult<ID, C> {
+impl<SID, C> SpacesResult<SID, C> {
     pub fn was_processed(self) -> bool {
         match self {
             Self::Processed { .. } => true,
@@ -27,71 +41,49 @@ impl<ID, C> SpacesResult<ID, C> {
     }
 }
 
-pub struct Spaces<T, ID, C> {
+/// Processor for spaces operations.
+pub struct Spaces<T, SID, S, K, F, C> {
+    manager: SpacesManager<SID, S, K, F, C>,
     notify: Notify,
-    queue: RefCell<VecDeque<(T, SpacesResult<ID, C>)>>,
+    queue: RefCell<VecDeque<(T, SpacesResult<SID, C>)>>,
 }
 
-impl<T, ID, C> Spaces<T, ID, C> {
-    pub fn new() -> Self {
+impl<T, SID, S, K, F, C> Spaces<T, SID, S, K, F, C> {
+    pub fn new(manager: SpacesManager<SID, S, K, F, C>) -> Self {
         Self {
+            manager,
             notify: Notify::new(),
             queue: RefCell::new(VecDeque::new()),
         }
     }
 }
 
-// NOTE: This is only here temporarily to satisfy clippy. We will, presumably, be supplying some
-// arguments to the `new()` method in the final implementation.
-impl<T, ID, C> Default for Spaces<T, ID, C> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T, ID, C> Processor<T> for Spaces<T, ID, C>
+impl<T, SID, S, K, F, C> Processor<T> for Spaces<T, SID, S, K, F, C>
 where
-    T: Borrow<SpacesArgs<ID, C>>,
+    T: Borrow<SpacesArgs<SID, C>>,
+    SID: SpaceId,
+    S: SpacesStore<SID, SpacesMessage<SID, C>, C>
+        + AuthStore<C>
+        + MessageStore<SpacesMessage<SID, C>>
+        + Debug,
+    K: KeyRegistryStore + KeySecretStore + Debug,
+    F: Forge<SID, SpacesMessage<SID, C>, C> + Debug,
+    C: Conditions,
 {
-    type Output = (T, SpacesResult<ID, C>);
+    type Output = (T, SpacesResult<SID, C>);
 
-    type Error = (T, SpacesError);
+    type Error = (T, SpacesError<SID, S, K, F, C>);
 
     async fn process(&self, input: T) -> Result<(), Self::Error> {
-        let input_args: &SpacesArgs<ID, C> = input.borrow();
+        let input_args: &SpacesArgs<SID, C> = input.borrow();
 
-        let result = if let SpacesArgs::Process {
-            operation_id: _,
-            verifying_key: _,
-            args: _,
-        } = input_args
-        {
-            // Do work.
-            //
-            //
-            // Manager::process(message)
-            //
-            // The input needs to satisfy:
-            // AuthoredMessage + SpacesMessage<ID, C>
-            //
-            // AuthoredMessage (AuthorId and OperationId) can potentially be satisfied by traits
-            // from p2panda-core; such as OperationId and Author. These can be pulled directly from
-            // the operation supplied as part of the input.
-            //
-            // Sometimes we need to call:
-            //
-            // Manager::spaces_repair_required()
-            //  - this will return a vec of id's
-            //
-            // If spaces_repair_required() returns id's, we consider repairing:
-            //
-            // Manager::repair(spaces_ids)
-            //
-            // But we might not want to call this immediately (perhaps we increment a counter and
-            // allow several messages to be processed before initiating the repair; this would be
-            // aimed at reducing redundant repairs across multiple peers in a single space).
+        let result = if let SpacesArgs::Process { msg } = input_args {
+            let events = match self.manager.process(msg).await {
+                Ok(events) => events,
+                Err(err) => return Err((input, err.into())),
+            };
 
-            (input, SpacesResult::Processed { events: Vec::new() })
+            (input, SpacesResult::Processed { events })
         } else {
             trace!("ignore non-spaces operation");
             (input, SpacesResult::Noop)
@@ -109,14 +101,23 @@ where
                 return Ok(item);
             }
 
-            // Wait for notification that an item was added.
             self.notify.notified().await;
         }
     }
 }
 
+/// Error types which can occur in the spaces processor.
 #[derive(Debug, Error)]
-pub enum SpacesError {
-    #[error("bbng")]
-    BadBadNotGood,
+pub enum SpacesError<SID, S, K, F, C>
+where
+    SID: SpaceId,
+    S: SpacesStore<SID, SpacesMessage<SID, C>, C>
+        + AuthStore<C>
+        + MessageStore<SpacesMessage<SID, C>>,
+    K: KeyRegistryStore + KeySecretStore + Debug,
+    F: Forge<SID, SpacesMessage<SID, C>, C> + Debug,
+    C: Conditions,
+{
+    #[error(transparent)]
+    ManagerError(#[from] SpacesManagerError<SID, S, K, F, C>),
 }
