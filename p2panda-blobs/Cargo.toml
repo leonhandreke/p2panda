@@ -37,5 +37,8 @@ tokio = { workspace = true, default-features = false, features = ["rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+clap = { version = "4.5.54", features = ["derive"] }
+futures-util = { workspace = true, default-features = true }
+p2panda-core = { workspace = true, default-features = true, features = ["test_utils"] }
 p2panda-net = { workspace = true, default-features = true, features = ["test_utils"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "signal", "time"] }
